@@ -1,7 +1,6 @@
 #include "model.h"
 #include <iostream>
 #include <fstream>
-#include <filesystem>
 #include <functional>
 #include <vector>
 #include <string>
@@ -10,6 +9,16 @@
 #include <algorithm>
 #include <cmath>
 #include <random>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <system_error>
+#ifdef _WIN32
+#include <filesystem>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #ifdef TINYNANOGPT_CUDA
 #include "cuda_training.h"
 #endif
@@ -252,39 +261,68 @@ void write_checkpoint(std::ostream& file, const GPT& model, const AdamW& optimiz
 bool save_checkpoint(const GPT& model, const AdamW& optimizer,
                      const std::unordered_map<char, int>& stoi, const std::string& filename,
                      const std::function<void(std::ostream&)>& append_state = {}) {
-    namespace fs = std::filesystem;
-    // Reserve a private staging directory on the destination filesystem. A
-    // concurrent writer must never truncate or remove another writer's file.
-    fs::path staging;
+    std::string staging = filename + ".tmp-";
+    std::string temporary;
     bool reserved = false;
+    bool saved = false;
     try {
+        // Reserve a directory next to the checkpoint so publication can use an atomic rename.
+#ifdef _WIN32
+        const auto prefix = staging;
         std::random_device random;
         do {
-            staging = filename + ".tmp-" + std::to_string(random());
-            reserved = fs::create_directory(staging);
+            staging = prefix + std::to_string(random());
+            reserved = std::filesystem::create_directory(staging);
         } while (!reserved);
-        auto temp = staging / "checkpoint";
+#else
+        staging += "XXXXXX";
+        if (!mkdtemp(staging.data())) {
+            throw std::system_error(errno, std::generic_category(), "create checkpoint directory");
+        }
+        reserved = true;
+#endif
+        temporary = staging + "/checkpoint";
         std::ofstream file;
         file.exceptions(std::ios::failbit | std::ios::badbit);
-        file.open(temp, std::ios::binary);
+        file.open(temporary, std::ios::binary);
         write_checkpoint(file, model, optimizer, stoi);
         if (append_state) append_state(file);
-        file.close(); // Flush buffered bytes and check the close before publishing.
-        fs::rename(temp, filename);
+        file.close();
+#ifdef _WIN32
+        std::filesystem::rename(temporary, filename);
+#else
+        struct stat existing;
+        if (lstat(filename.c_str(), &existing) == 0) {
+            if (S_ISREG(existing.st_mode)) {
+                const auto permissions = existing.st_mode & (S_IRWXU | S_IRWXG | S_IRWXO);
+                if (chmod(temporary.c_str(), permissions) != 0) {
+                    throw std::system_error(errno, std::generic_category(), "preserve checkpoint permissions");
+                }
+            }
+        } else if (errno != ENOENT) {
+            throw std::system_error(errno, std::generic_category(), "inspect checkpoint permissions");
+        }
+        if (std::rename(temporary.c_str(), filename.c_str()) != 0) {
+            throw std::system_error(errno, std::generic_category(), "replace checkpoint");
+        }
+#endif
+        saved = true;
     } catch (const std::exception& e) {
         std::cerr << "Failed to save checkpoint " << filename << ": " << e.what() << '\n';
-        if (reserved) {
-            std::error_code ignored;
-            fs::remove(staging / "checkpoint", ignored);
-            fs::remove(staging, ignored);
-        }
-        return false;
     }
-    std::error_code cleanup_error;
-    fs::remove(staging, cleanup_error);
-    if (cleanup_error) std::cerr << "Could not remove " << staging << ": " << cleanup_error.message() << '\n';
-    std::cout << "\nCheckpoint saved to " << filename << std::endl;
-    return true;
+
+    if (reserved) {
+        if (!saved && !temporary.empty()) std::remove(temporary.c_str());
+        std::error_code cleanup;
+#ifdef _WIN32
+        std::filesystem::remove(staging, cleanup);
+#else
+        if (rmdir(staging.c_str()) != 0) cleanup = {errno, std::generic_category()};
+#endif
+        if (cleanup) std::cerr << "Could not remove " << staging << ": " << cleanup.message() << '\n';
+    }
+    if (saved) std::cout << "\nCheckpoint saved to " << filename << std::endl;
+    return saved;
 }
 
 // Legacy checkpoints store FP32 weights, the update count, and the byte vocabulary.
