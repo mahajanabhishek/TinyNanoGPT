@@ -47,13 +47,13 @@ void report(int step, double seconds, float loss) {
     std::cout << "STEP " << step << ' ' << seconds << ' ' << loss << std::endl;
 }
 
-int main(int argc, char** argv) {
+static int run_benchmark(int argc, char** argv) API_AVAILABLE(macos(12.0)) {
     @autoreleasepool {
         try {
             if (argc != 4) throw std::invalid_argument("Usage: metal-train-bench DATA BATCH STEPS");
             const int batch = std::stoi(argv[2]), steps = std::stoi(argv[3]);
             if (batch < 1 || batch > 64 || steps < 1 || steps > 100) {
-                throw std::invalid_argument("Expected batch size 1–64 and 1–100 warmup steps");
+                throw std::invalid_argument("Expected batch size 1–64 and step count 1–100");
             }
             const auto [tokens, stoi, itos, vocabulary] = utils::load_data(argv[1]);
             if (tokens.size() < static_cast<size_t>(steps * batch + time_steps)) {
@@ -263,4 +263,12 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+}
+
+int main(int argc, char** argv) {
+    if (@available(macOS 12.0, *)) {
+        return run_benchmark(argc, argv);
+    }
+    std::cerr << "The Metal training benchmark requires macOS 12 or newer.\n";
+    return 1;
 }

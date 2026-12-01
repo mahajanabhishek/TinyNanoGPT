@@ -51,13 +51,31 @@ inline bool configure(const std::string& option) {
 }
 
 #if defined(TINYNANOGPT_USE_METAL) && defined(__APPLE__)
+inline std::atomic<std::size_t>& completed_metal_products() {
+    static std::atomic<std::size_t> count{0};
+    return count;
+}
+
 inline bool try_metal_matmul(const float* left, const float* right, float* output,
                             std::size_t rows, std::size_t columns, std::size_t inner) {
     const auto device = selected_device().load(std::memory_order_relaxed);
-    return device != Device::cpu &&
-        metal_matmul(left, right, output, rows, columns, inner, device == Device::metal);
+    if (device == Device::cpu ||
+        !metal_matmul(left, right, output, rows, columns, inner, device == Device::metal)) return false;
+    completed_metal_products().fetch_add(1, std::memory_order_relaxed);
+    return true;
 }
 #endif
+
+inline void report_metal_usage(const char* stage) {
+#if defined(TINYNANOGPT_USE_METAL) && defined(__APPLE__)
+    if (selected_device().load(std::memory_order_relaxed) != Device::cpu) {
+        std::cout << "Metal matrix multiplications completed (" << stage << "): "
+                  << completed_metal_products().load(std::memory_order_relaxed) << std::endl;
+    }
+#else
+    (void)stage;
+#endif
+}
 
 } // namespace matrix_backend
 
