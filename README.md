@@ -39,7 +39,7 @@ g++ -std=c++17 -O2 -o generate generate.cpp -I.
 
 ### Compute device
 
-Run `make` to build `build/train` and `build/generate`. On macOS this enables Metal and Accelerate. On Linux it builds the portable CPU implementation. The single-file build commands above also build the portable CPU implementation.
+Run `make` to build `build/train` and `build/generate`. On macOS this enables Accelerate and builds the optional Metal backend. The backend requires macOS 10.15 or newer and a GPU that supports Metal Performance Shaders. On Linux and with the single-file build commands above, the executables use the portable CPU implementation.
 
 ```bash
 make
@@ -51,9 +51,22 @@ make
 - `--device cpu` runs all operations on CPU and skips GPU detection. On macOS, a build with Accelerate enabled uses it for dense matrix products.
 - `--device metal` requests Metal for matrix products of any size. Unsupported products and GPU errors fall back to CPU.
 
-Only matrix multiplication is offloaded. Transferring matrices between the CPU and a discrete GPU can offset compute savings. CPU and Metal builds use the same checkpoint format.
+The trainer offloads eligible matrix multiplications to the GPU and runs attention and the optimizer on the CPU. When Metal is selected, the trainer prints the count of completed GPU matrix multiplications after the first step and at the end. A count of zero means the CPU handled all products up to that point. Transferring matrices between the CPU and a discrete GPU can offset compute savings. CPU and Metal builds use the same checkpoint format.
 
 Use `make METAL=0 ACCELERATE=0 BUILD_DIR=build/cpu` for a portable CPU-only build on macOS. To enable parallel CPU attention with OpenMP, pass `OPENMP=1` and use `OMP_NUM_THREADS` to choose the thread count at runtime. Apple Clang builds may need `OPENMP_FLAGS` and `OPENMP_LIBS` pointing to an installed OpenMP runtime. Use a separate `BUILD_DIR` for each build configuration.
+
+### Standalone Metal training benchmark
+
+On macOS 12 or newer with a GPU that supports Metal Performance Shaders, run this benchmark from the repo root:
+
+```bash
+make metal-benchmark
+./build/metal-train-bench data/shakespeare.txt 64 8
+```
+
+This runs eight steps at batch size 64 with a six-layer model and a context of 256 characters. The benchmark uses FP16 matrix multiplications and selected activations and keeps optimizer updates on the GPU. Each `STEP` line gives the step number, elapsed seconds, and loss. Skip the first step when calculating steady-state timing because it includes graph compilation.
+
+These timings apply to the standalone benchmark, which runs up to 100 steps and writes no checkpoints. Use `build/train` to save checkpoints for text generation.
 
 ## Usage
 
