@@ -8,6 +8,16 @@
 #include <algorithm>
 #include <cmath>
 #include <random>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <system_error>
+#ifdef _WIN32
+#include <filesystem>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 // Simple structure for loss logging
 struct LossLog {
@@ -189,21 +199,8 @@ std::string generate(
     return result;
 }
 
-// Save model checkpoint
-void save_checkpoint(
-    const GPT& model,
-    const AdamW& optimizer,
-    int step,
-    const std::unordered_map<char, int>& stoi,
-    const std::unordered_map<int, char>& itos,
-    const std::string& filename) {
-    
-    std::ofstream file(filename, std::ios::binary);
-    if (!file.is_open()) {
-        std::cerr << "Could not open checkpoint file for writing: " << filename << std::endl;
-        return;
-    }
-    
+void write_checkpoint(std::ostream& file, const GPT& model, const AdamW& optimizer,
+                      const std::unordered_map<char, int>& stoi) {
     // Write config
     file.write(reinterpret_cast<const char*>(&model.config.vocab_size), sizeof(int));
     file.write(reinterpret_cast<const char*>(&model.config.block_size), sizeof(int));
@@ -241,7 +238,7 @@ void save_checkpoint(
     file.write(reinterpret_cast<const char*>(model.ln_f_weight.data.data()), model.ln_f_weight.dims[0] * sizeof(float));
     file.write(reinterpret_cast<const char*>(model.ln_f_bias.data.data()), model.ln_f_bias.dims[0] * sizeof(float));
     
-    // Write optimizer state (simplified - just learning rate for now)
+    // Write the learning rate and completed update count.
     file.write(reinterpret_cast<const char*>(&optimizer.learning_rate), sizeof(float));
     file.write(reinterpret_cast<const char*>(&optimizer.t), sizeof(int));
     
@@ -254,9 +251,71 @@ void save_checkpoint(
         file.write(&c, sizeof(char));
         file.write(reinterpret_cast<const char*>(&idx), sizeof(int));
     }
-    
-    file.close();
-    std::cout << "\nCheckpoint saved to " << filename << std::endl;
+}
+
+bool save_checkpoint(const GPT& model, const AdamW& optimizer,
+                     const std::unordered_map<char, int>& stoi, const std::string& filename) {
+    std::string staging = filename + ".tmp-";
+    std::string temporary;
+    bool reserved = false;
+    bool saved = false;
+    try {
+        // Reserve a directory next to the checkpoint so publication can use an atomic rename.
+#ifdef _WIN32
+        const auto prefix = staging;
+        std::random_device random;
+        do {
+            staging = prefix + std::to_string(random());
+            reserved = std::filesystem::create_directory(staging);
+        } while (!reserved);
+#else
+        staging += "XXXXXX";
+        if (!mkdtemp(staging.data())) {
+            throw std::system_error(errno, std::generic_category(), "create checkpoint directory");
+        }
+        reserved = true;
+#endif
+        temporary = staging + "/checkpoint";
+        std::ofstream file;
+        file.exceptions(std::ios::failbit | std::ios::badbit);
+        file.open(temporary, std::ios::binary);
+        write_checkpoint(file, model, optimizer, stoi);
+        file.close();
+#ifdef _WIN32
+        std::filesystem::rename(temporary, filename);
+#else
+        struct stat existing;
+        if (lstat(filename.c_str(), &existing) == 0) {
+            if (S_ISREG(existing.st_mode)) {
+                const auto permissions = existing.st_mode & (S_IRWXU | S_IRWXG | S_IRWXO);
+                if (chmod(temporary.c_str(), permissions) != 0) {
+                    throw std::system_error(errno, std::generic_category(), "preserve checkpoint permissions");
+                }
+            }
+        } else if (errno != ENOENT) {
+            throw std::system_error(errno, std::generic_category(), "inspect checkpoint permissions");
+        }
+        if (std::rename(temporary.c_str(), filename.c_str()) != 0) {
+            throw std::system_error(errno, std::generic_category(), "replace checkpoint");
+        }
+#endif
+        saved = true;
+    } catch (const std::exception& e) {
+        std::cerr << "Failed to save checkpoint " << filename << ": " << e.what() << '\n';
+    }
+
+    if (reserved) {
+        if (!saved && !temporary.empty()) std::remove(temporary.c_str());
+        std::error_code cleanup;
+#ifdef _WIN32
+        std::filesystem::remove(staging, cleanup);
+#else
+        if (rmdir(staging.c_str()) != 0) cleanup = {errno, std::generic_category()};
+#endif
+        if (cleanup) std::cerr << "Could not remove " << staging << ": " << cleanup.message() << '\n';
+    }
+    if (saved) std::cout << "\nCheckpoint saved to " << filename << std::endl;
+    return saved;
 }
 
 // Load model checkpoint
@@ -505,15 +564,15 @@ int main(int argc, char* argv[]) {
         }
         
         // Save checkpoint
-        if (step > 0 && step % 1000 == 0) {
-            std::string checkpoint_file = checkpoint_dir + "checkpoint_" + std::to_string(step) + ".bin";
-            save_checkpoint(model, optimizer, step, stoi, itos, checkpoint_file);
+        if (optimizer.t % 1000 == 0) {
+            std::string checkpoint_file = checkpoint_dir + "checkpoint_" + std::to_string(optimizer.t) + ".bin";
+            if (!save_checkpoint(model, optimizer, stoi, checkpoint_file)) return 1;
         }
     }
     
     // Save final checkpoint
     std::string final_checkpoint = checkpoint_dir + "checkpoint_final.bin";
-    save_checkpoint(model, optimizer, max_steps, stoi, itos, final_checkpoint);
+    if (!save_checkpoint(model, optimizer, stoi, final_checkpoint)) return 1;
     
     // Save loss log
     std::string loss_log_file = checkpoint_dir + "loss_log.json";
