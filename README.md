@@ -51,7 +51,7 @@ make
 - `--device cpu` runs all operations on CPU and skips GPU detection. On macOS, a build with Accelerate enabled uses it for dense matrix products.
 - `--device metal` requests Metal for matrix products of any size. Unsupported products and GPU errors fall back to CPU.
 
-The trainer offloads eligible matrix multiplications to the GPU and runs attention and the optimizer on the CPU. When Metal is selected, the trainer prints the count of completed GPU matrix multiplications after the first step and at the end. A count of zero means the CPU handled all products up to that point. Transferring matrices between the CPU and a discrete GPU can offset compute savings. CPU and Metal builds use the same checkpoint format.
+With the Metal backend, the trainer offloads eligible matrix multiplications to the GPU and runs attention and the optimizer on the CPU. When Metal is selected, the trainer prints the count of completed GPU matrix multiplications after the first step and at the end. A count of zero means the CPU handled all products up to that point. Transferring matrices between the CPU and a discrete GPU can offset compute savings. CPU and Metal builds use the same checkpoint format.
 
 Use `make METAL=0 ACCELERATE=0 BUILD_DIR=build/cpu` for a portable CPU-only build on macOS. To enable parallel CPU attention with OpenMP, pass `OPENMP=1` and use `OMP_NUM_THREADS` to choose the thread count at runtime. Apple Clang builds may need `OPENMP_FLAGS` and `OPENMP_LIBS` pointing to an installed OpenMP runtime. Use a separate `BUILD_DIR` for each build configuration.
 
