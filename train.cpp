@@ -545,6 +545,7 @@ int main(int argc, char* argv[]) {
                 std::cout << "\n--- Sample ---\n" << sample << "\n--- End sample ---\n";
             }
             std::cout << std::endl;
+            if (step == 0) matrix_backend::report_metal_usage("after first step");
         }
         
         // Save checkpoint
@@ -562,6 +563,7 @@ int main(int argc, char* argv[]) {
     std::string loss_log_file = checkpoint_dir + "loss_log.json";
     loss_log.save(loss_log_file);
     
+    matrix_backend::report_metal_usage("total");
     std::cout << "Training completed!" << std::endl;
     return 0;
 }

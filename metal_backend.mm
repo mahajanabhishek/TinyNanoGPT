@@ -23,9 +23,13 @@ class MetalBackend {
 public:
     MetalBackend() {
         @autoreleasepool {
-            device = find_device();
-            queue = [device newCommandQueue];
-            if (device) managed = !device.hasUnifiedMemory;
+            if (@available(macOS 10.15, *)) {
+                device = find_device();
+                if (!device) return;
+                queue = [device newCommandQueue];
+                managed = !device.hasUnifiedMemory;
+                max_buffer_length = device.maxBufferLength;
+            }
         }
     }
 
@@ -92,13 +96,14 @@ private:
     std::array<id<MTLBuffer>, 3> buffers{};
     id<MTLBuffer> readback = nil;
     std::mutex mutex;
+    std::size_t max_buffer_length = 0;
     bool managed = false;
     bool disabled = false;
 
     MPSMatrix* matrix(std::size_t slot, std::size_t height, std::size_t width) {
-        if (height == 0 || width == 0 || width > device.maxBufferLength / sizeof(float)) return nil;
+        if (height == 0 || width == 0 || width > max_buffer_length / sizeof(float)) return nil;
         const auto pitch = [MPSMatrixDescriptor rowBytesForColumns:width dataType:MPSDataTypeFloat32];
-        if (pitch == 0 || height > device.maxBufferLength / pitch) return nil;
+        if (pitch == 0 || height > max_buffer_length / pitch) return nil;
         MTLResourceOptions mode = MTLResourceStorageModeShared;
         if (managed) mode = slot == 2 ? MTLResourceStorageModePrivate : MTLResourceStorageModeManaged;
         if (!reserve(buffers[slot], height * pitch, mode)) return nil;
