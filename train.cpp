@@ -8,6 +8,9 @@
 #include <algorithm>
 #include <cmath>
 #include <random>
+#ifdef TINYNANOGPT_CUDA
+#include "cuda_training.h"
+#endif
 
 // Simple structure for loss logging
 struct LossLog {
@@ -377,7 +380,12 @@ int main(int argc, char* argv[]) {
         }
     }
     
-    if (!matrix_backend::configure(device)) return 1;
+    if (device == "cuda") {
+#ifndef TINYNANOGPT_CUDA
+        std::cerr << "Build with make cuda-train and run build/cuda/train --device cuda\n";
+        return 1;
+#endif
+    } else if (!matrix_backend::configure(device)) return 1;
 
     if (max_steps < 0 || batch_size < 1 || block_size < 1 || n_layer < 0 ||
         n_head < 1 || n_embd < 1 || n_embd % n_head != 0) {
@@ -444,6 +452,33 @@ int main(int argc, char* argv[]) {
     params.push_back(&model.ln_f_weight);
     params.push_back(&model.ln_f_bias);
     
+#ifdef TINYNANOGPT_CUDA
+    if (device == "cuda") {
+        CudaTrainer gpu(model, params, tokens);
+        LossLog log;
+        auto started = std::chrono::steady_clock::now();
+        for (int step = 0; step < max_steps; ++step) {
+            optimizer.learning_rate = get_lr(step, warmup_steps, max_steps, learning_rate, learning_rate * 0.1f);
+            auto loss = gpu.step(batch_size, optimizer.learning_rate);
+            optimizer.t = step + 1;
+            if (step % 100 == 0 || step + 1 == max_steps) {
+                float value = loss.item<float>(); // synchronize before reporting throughput
+                double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+                log.add(step, value);
+                std::cout << "CUDA step " << step + 1 << "/" << max_steps << " loss " << value
+                          << " tokens/s " << (double(step + 1) * batch_size * block_size / seconds) << std::endl;
+            }
+            if (step > 0 && step % 1000 == 0) {
+                gpu.copy_to_host();
+                save_checkpoint(model, optimizer, step, stoi, itos, "checkpoint_" + std::to_string(step) + ".bin");
+            }
+        }
+        gpu.copy_to_host();
+        save_checkpoint(model, optimizer, max_steps, stoi, itos, "checkpoint_final.bin");
+        log.save("loss_log.json");
+        return 0;
+    }
+#endif
     optimizer.init(params);
     
     // Training loop

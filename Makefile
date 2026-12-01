@@ -39,6 +39,20 @@ endif
 .PHONY: all
 all: $(BUILD_DIR)/train $(BUILD_DIR)/generate
 
+# Use the LibTorch libraries shipped with the active CUDA PyTorch installation.
+PYTHON ?= python3
+TORCH_DIR = $(shell $(PYTHON) -c 'import pathlib, torch; print(pathlib.Path(torch.__file__).parent)')
+TORCH_ABI = $(shell $(PYTHON) -c 'import torch; print(int(torch.compiled_with_cxx11_abi()))')
+.PHONY: cuda-train
+cuda-train: $(BUILD_DIR)/cuda/train
+
+$(BUILD_DIR)/cuda/train: train.cpp cuda_training.h model.h matrix_backend.h Makefile
+	mkdir -p $(@D)
+	$(CXX) -std=c++20 -O2 -DTINYNANOGPT_CUDA -D_GLIBCXX_USE_CXX11_ABI=$(TORCH_ABI) \
+	  -isystem "$(TORCH_DIR)/include" -isystem "$(TORCH_DIR)/include/torch/csrc/api/include" \
+	  $< -L"$(TORCH_DIR)/lib" -Wl,-rpath,"$(TORCH_DIR)/lib" -Wl,--no-as-needed \
+	  -ltorch_cuda -ltorch_cpu -ltorch -lc10 -o $@
+
 $(BUILD_DIR)/%: %.cpp model.h matrix_backend.h $(BACKEND_SOURCES) Makefile | $(BUILD_DIR)
 	$(CXX) -std=c++17 $(CPPFLAGS) $(CXXFLAGS) $(BACKEND_FLAGS) $< $(BACKEND_SOURCES) $(LDFLAGS) $(BACKEND_LIBS) $(LDLIBS) -o $@
 

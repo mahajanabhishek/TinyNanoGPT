@@ -57,6 +57,25 @@ Use `make METAL=0 ACCELERATE=0 BUILD_DIR=build/cpu` for a portable CPU-only buil
 
 ## Usage
 
+### NVIDIA CUDA training on Linux or WSL 2
+
+With a CUDA-enabled PyTorch installation visible to `python3` and a C++20
+compiler, build the optional C++ trainer from the repository root:
+
+```bash
+make cuda-train
+run_dir=$(mktemp -d "$PWD/build/cuda-run-XXXXXX")
+cd "$run_dir"
+../cuda/train --device cuda --data ../../data/shakespeare.txt --max_steps 5000
+```
+
+This target links the LibTorch libraries shipped with PyTorch. Training uses
+GPU-resident weights and AdamW state, causal scaled dot-product attention, and
+FP32 parameters with high-precision-mode float32 matmuls (TF32 permitted).
+Each optimizer step accumulates the requested batch in groups of at most eight
+sequences. The trainer prints cumulative training throughput and writes the
+branch's binary checkpoints for use with the existing generator.
+
 ### Training
 ```bash
 ./train --data ./data/shakespeare.txt --max_steps 1000 --batch_size 32 --block_size 128
