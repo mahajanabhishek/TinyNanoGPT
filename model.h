@@ -811,6 +811,30 @@ private:
     }
 };
 
+inline std::vector<Tensor*> model_parameters(GPT& model) {
+    std::vector<Tensor*> params;
+    // Collect all model parameters
+    params.push_back(&model.wte_weight);
+    params.push_back(&model.wpe_weight);
+    for (Block& block : model.blocks) {
+        params.push_back(&block.ln_1_weight);
+        params.push_back(&block.ln_1_bias);
+        params.push_back(&block.attn.c_attn_weight);
+        params.push_back(&block.attn.c_attn_bias);
+        params.push_back(&block.attn.c_proj_weight);
+        params.push_back(&block.attn.c_proj_bias);
+        params.push_back(&block.ln_2_weight);
+        params.push_back(&block.ln_2_bias);
+        params.push_back(&block.mlp.c_fc_weight);
+        params.push_back(&block.mlp.c_fc_bias);
+        params.push_back(&block.mlp.c_proj_weight);
+        params.push_back(&block.mlp.c_proj_bias);
+    }
+    params.push_back(&model.ln_f_weight);
+    params.push_back(&model.ln_f_bias);
+    return params;
+}
+
 // AdamW optimizer
 class AdamW {
 public:

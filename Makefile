@@ -43,10 +43,11 @@ all: $(BUILD_DIR)/train $(BUILD_DIR)/generate
 PYTHON ?= python3
 TORCH_DIR = $(shell $(PYTHON) -c 'import pathlib, torch; print(pathlib.Path(torch.__file__).parent)')
 TORCH_ABI = $(shell $(PYTHON) -c 'import torch; print(int(torch.compiled_with_cxx11_abi()))')
-.PHONY: cuda-train
+.PHONY: cuda-train cuda-generate
 cuda-train: $(BUILD_DIR)/cuda/train
+cuda-generate: $(BUILD_DIR)/cuda/generate
 
-$(BUILD_DIR)/cuda/train: train.cpp cuda_training.h model.h matrix_backend.h Makefile
+$(BUILD_DIR)/cuda/%: %.cpp cuda_training.h model.h matrix_backend.h Makefile
 	mkdir -p $(@D)
 	$(CXX) -std=c++20 -O2 -DTINYNANOGPT_CUDA -D_GLIBCXX_USE_CXX11_ABI=$(TORCH_ABI) \
 	  -isystem "$(TORCH_DIR)/include" -isystem "$(TORCH_DIR)/include/torch/csrc/api/include" \

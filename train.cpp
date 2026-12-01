@@ -1,6 +1,8 @@
 #include "model.h"
 #include <iostream>
 #include <fstream>
+#include <filesystem>
+#include <functional>
 #include <vector>
 #include <string>
 #include <chrono>
@@ -192,21 +194,8 @@ std::string generate(
     return result;
 }
 
-// Save model checkpoint
-void save_checkpoint(
-    const GPT& model,
-    const AdamW& optimizer,
-    int step,
-    const std::unordered_map<char, int>& stoi,
-    const std::unordered_map<int, char>& itos,
-    const std::string& filename) {
-    
-    std::ofstream file(filename, std::ios::binary);
-    if (!file.is_open()) {
-        std::cerr << "Could not open checkpoint file for writing: " << filename << std::endl;
-        return;
-    }
-    
+void write_checkpoint(std::ostream& file, const GPT& model, const AdamW& optimizer,
+                      const std::unordered_map<char, int>& stoi) {
     // Write config
     file.write(reinterpret_cast<const char*>(&model.config.vocab_size), sizeof(int));
     file.write(reinterpret_cast<const char*>(&model.config.block_size), sizeof(int));
@@ -258,82 +247,71 @@ void save_checkpoint(
         file.write(reinterpret_cast<const char*>(&idx), sizeof(int));
     }
     
-    file.close();
-    std::cout << "\nCheckpoint saved to " << filename << std::endl;
 }
 
-// Load model checkpoint
-void load_checkpoint(
-    GPT& model,
-    AdamW& optimizer,
-    int& step,
-    std::unordered_map<char, int>& stoi,
-    std::unordered_map<int, char>& itos,
-    const std::string& filename) {
-    
-    std::ifstream file(filename, std::ios::binary);
-    if (!file.is_open()) {
-        std::cerr << "Could not open checkpoint file for reading: " << filename << std::endl;
-        return;
+bool save_checkpoint(const GPT& model, const AdamW& optimizer,
+                     const std::unordered_map<char, int>& stoi, const std::string& filename,
+                     const std::function<void(std::ostream&)>& append_state = {}) {
+    namespace fs = std::filesystem;
+    // Reserve a private staging directory on the destination filesystem. A
+    // concurrent writer must never truncate or remove another writer's file.
+    fs::path staging;
+    bool reserved = false;
+    try {
+        std::random_device random;
+        do {
+            staging = filename + ".tmp-" + std::to_string(random());
+            reserved = fs::create_directory(staging);
+        } while (!reserved);
+        auto temp = staging / "checkpoint";
+        std::ofstream file;
+        file.exceptions(std::ios::failbit | std::ios::badbit);
+        file.open(temp, std::ios::binary);
+        write_checkpoint(file, model, optimizer, stoi);
+        if (append_state) append_state(file);
+        file.close(); // Flush buffered bytes and check the close before publishing.
+        fs::rename(temp, filename);
+    } catch (const std::exception& e) {
+        std::cerr << "Failed to save checkpoint " << filename << ": " << e.what() << '\n';
+        if (reserved) {
+            std::error_code ignored;
+            fs::remove(staging / "checkpoint", ignored);
+            fs::remove(staging, ignored);
+        }
+        return false;
     }
-    
-    // Read config
-    file.read(reinterpret_cast<char*>(&model.config.vocab_size), sizeof(int));
-    file.read(reinterpret_cast<char*>(&model.config.block_size), sizeof(int));
-    file.read(reinterpret_cast<char*>(&model.config.n_layer), sizeof(int));
-    file.read(reinterpret_cast<char*>(&model.config.n_head), sizeof(int));
-    file.read(reinterpret_cast<char*>(&model.config.n_embd), sizeof(int));
-    
-    // Read model weights
-    // wte
-    int wte_size = model.wte_weight.dims[0] * model.wte_weight.dims[1];
-    file.read(reinterpret_cast<char*>(model.wte_weight.data.data()), wte_size * sizeof(float));
-    // wpe
-    int wpe_size = model.wpe_weight.dims[0] * model.wpe_weight.dims[1];
-    file.read(reinterpret_cast<char*>(model.wpe_weight.data.data()), wpe_size * sizeof(float));
-    // blocks
-    for (Block& block : model.blocks) {
-        // ln_1
-        file.read(reinterpret_cast<char*>(block.ln_1_weight.data.data()), block.ln_1_weight.dims[0] * sizeof(float));
-        file.read(reinterpret_cast<char*>(block.ln_1_bias.data.data()), block.ln_1_bias.dims[0] * sizeof(float));
-        // attn
-        file.read(reinterpret_cast<char*>(block.attn.c_attn_weight.data.data()), block.attn.c_attn_weight.dims[0] * block.attn.c_attn_weight.dims[1] * sizeof(float));
-        file.read(reinterpret_cast<char*>(block.attn.c_attn_bias.data.data()), block.attn.c_attn_bias.dims[0] * sizeof(float));
-        file.read(reinterpret_cast<char*>(block.attn.c_proj_weight.data.data()), block.attn.c_proj_weight.dims[0] * block.attn.c_proj_weight.dims[1] * sizeof(float));
-        file.read(reinterpret_cast<char*>(block.attn.c_proj_bias.data.data()), block.attn.c_proj_bias.dims[0] * sizeof(float));
-        // ln_2
-        file.read(reinterpret_cast<char*>(block.ln_2_weight.data.data()), block.ln_2_weight.dims[0] * sizeof(float));
-        file.read(reinterpret_cast<char*>(block.ln_2_bias.data.data()), block.ln_2_bias.dims[0] * sizeof(float));
-        // mlp
-        file.read(reinterpret_cast<char*>(block.mlp.c_fc_weight.data.data()), block.mlp.c_fc_weight.dims[0] * block.mlp.c_fc_weight.dims[1] * sizeof(float));
-        file.read(reinterpret_cast<char*>(block.mlp.c_fc_bias.data.data()), block.mlp.c_fc_bias.dims[0] * sizeof(float));
-        file.read(reinterpret_cast<char*>(block.mlp.c_proj_weight.data.data()), block.mlp.c_proj_weight.dims[0] * block.mlp.c_proj_weight.dims[1] * sizeof(float));
-        file.read(reinterpret_cast<char*>(block.mlp.c_proj_bias.data.data()), block.mlp.c_proj_bias.dims[0] * sizeof(float));
+    std::error_code cleanup_error;
+    fs::remove(staging, cleanup_error);
+    if (cleanup_error) std::cerr << "Could not remove " << staging << ": " << cleanup_error.message() << '\n';
+    std::cout << "\nCheckpoint saved to " << filename << std::endl;
+    return true;
+}
+
+// Legacy checkpoints store FP32 weights, the update count, and the byte vocabulary.
+int load_training_weights(GPT& model, const std::unordered_map<char, int>& stoi, std::istream& file) {
+    const auto& c = model.config;
+    for (int expected : {c.vocab_size, c.block_size, c.n_layer, c.n_head, c.n_embd}) {
+        int actual;
+        file.read(reinterpret_cast<char*>(&actual), sizeof(actual));
+        if (actual != expected) throw std::runtime_error("Checkpoint dimensions differ from training settings");
     }
-    // ln_f
-    file.read(reinterpret_cast<char*>(model.ln_f_weight.data.data()), model.ln_f_weight.dims[0] * sizeof(float));
-    file.read(reinterpret_cast<char*>(model.ln_f_bias.data.data()), model.ln_f_bias.dims[0] * sizeof(float));
-    
-    // Read optimizer state
-    file.read(reinterpret_cast<char*>(&optimizer.learning_rate), sizeof(float));
-    file.read(reinterpret_cast<char*>(&optimizer.t), sizeof(int));
-    
-    // Read vocab mappings
-    int vocab_size;
-    file.read(reinterpret_cast<char*>(&vocab_size), sizeof(int));
-    stoi.clear();
-    itos.clear();
-    for (int i = 0; i < vocab_size; i++) {
-        char c;
-        int idx;
-        file.read(&c, sizeof(char));
-        file.read(reinterpret_cast<char*>(&idx), sizeof(int));
-        stoi[c] = idx;
-        itos[idx] = c;
+    for (auto* weight : model_parameters(model))
+        file.read(reinterpret_cast<char*>(weight->data.data()), weight->data.size() * sizeof(float));
+    file.ignore(sizeof(float)); // previous learning rate
+    int step, size;
+    file.read(reinterpret_cast<char*>(&step), sizeof(step));
+    file.read(reinterpret_cast<char*>(&size), sizeof(size));
+    if (step < 0 || size != c.vocab_size) throw std::runtime_error("Invalid checkpoint metadata");
+    std::unordered_map<char, int> saved_vocab;
+    for (int i = 0; i < size; ++i) {
+        char ch;
+        int id;
+        file.get(ch);
+        file.read(reinterpret_cast<char*>(&id), sizeof(id));
+        saved_vocab[ch] = id;
     }
-    
-    file.close();
-    std::cout << "Checkpoint loaded from " << filename << " (step " << step << ")" << std::endl;
+    if (saved_vocab != stoi) throw std::runtime_error("Checkpoint vocabulary differs from dataset");
+    return step;
 }
 
 int main(int argc, char* argv[]) {
@@ -351,6 +329,7 @@ int main(int argc, char* argv[]) {
     int seed = 42;
     
     std::string device = "auto";
+    std::string resume_path;
 
     // Parse command line arguments (simplified)
     for (int i = 1; i < argc; i++) {
@@ -361,6 +340,9 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
             device = argv[++i];
+        } else if (arg == "--resume") {
+            if (++i == argc) { std::cerr << "Missing checkpoint path\n"; return 1; }
+            resume_path = argv[i];
         } else if (arg == "--data" && i + 1 < argc) {
             data_path = argv[++i];
         } else if (arg == "--max_steps" && i + 1 < argc) {
@@ -380,6 +362,10 @@ int main(int argc, char* argv[]) {
         }
     }
     
+    if (!resume_path.empty() && device != "cuda") {
+        std::cerr << "--resume requires --device cuda\n";
+        return 1;
+    }
     if (device == "cuda") {
 #ifndef TINYNANOGPT_CUDA
         std::cerr << "Build with make cuda-train and run build/cuda/train --device cuda\n";
@@ -431,33 +417,47 @@ int main(int argc, char* argv[]) {
     AdamW optimizer(learning_rate);
     
     // Initialize optimizer with model parameters
-    std::vector<Tensor*> params;
-    // Collect all model parameters
-    params.push_back(&model.wte_weight);
-    params.push_back(&model.wpe_weight);
-    for (Block& block : model.blocks) {
-        params.push_back(&block.ln_1_weight);
-        params.push_back(&block.ln_1_bias);
-        params.push_back(&block.attn.c_attn_weight);
-        params.push_back(&block.attn.c_attn_bias);
-        params.push_back(&block.attn.c_proj_weight);
-        params.push_back(&block.attn.c_proj_bias);
-        params.push_back(&block.ln_2_weight);
-        params.push_back(&block.ln_2_bias);
-        params.push_back(&block.mlp.c_fc_weight);
-        params.push_back(&block.mlp.c_fc_bias);
-        params.push_back(&block.mlp.c_proj_weight);
-        params.push_back(&block.mlp.c_proj_bias);
-    }
-    params.push_back(&model.ln_f_weight);
-    params.push_back(&model.ln_f_bias);
+    auto params = model_parameters(model);
     
 #ifdef TINYNANOGPT_CUDA
     if (device == "cuda") {
-        CudaTrainer gpu(model, params, tokens);
+        int start_step = 0;
+        std::ifstream resume;
+        if (!resume_path.empty()) {
+            try {
+                resume.exceptions(std::ios::failbit | std::ios::badbit);
+                resume.open(resume_path, std::ios::binary);
+                start_step = load_training_weights(model, stoi, resume);
+            } catch (const std::exception& e) {
+                std::cerr << "Cannot load " << resume_path << ": " << e.what() << '\n';
+                return 1;
+            }
+            if (max_steps <= start_step) {
+                std::cerr << "--max_steps must exceed the saved step\n";
+                return 1;
+            }
+        }
+        const int64_t batches_per_pass = (static_cast<int64_t>(tokens.size()) - block_size + batch_size - 1) / batch_size;
+        CudaTrainer gpu(model, params, tokens, (start_step % batches_per_pass) * batch_size);
+        if (resume.is_open()) {
+            try {
+                bool restored = gpu.load_optimizer(resume, start_step);
+                std::cout << "Continuing from step " << start_step
+                          << (restored ? " with restored AdamW state\n" : " with fresh AdamW moments (legacy checkpoint)\n");
+                resume.close();
+            } catch (const std::exception& e) {
+                std::cerr << "Cannot restore optimizer from " << resume_path << ": " << e.what() << '\n';
+                return 1;
+            }
+        }
+        auto save_gpu = [&](const std::string& path) {
+            gpu.copy_to_host();
+            return save_checkpoint(model, optimizer, stoi, path,
+                                   [&](std::ostream& out) { gpu.save_optimizer(out); });
+        };
         LossLog log;
         auto started = std::chrono::steady_clock::now();
-        for (int step = 0; step < max_steps; ++step) {
+        for (int step = start_step; step < max_steps; ++step) {
             optimizer.learning_rate = get_lr(step, warmup_steps, max_steps, learning_rate, learning_rate * 0.1f);
             auto loss = gpu.step(batch_size, optimizer.learning_rate);
             optimizer.t = step + 1;
@@ -466,15 +466,13 @@ int main(int argc, char* argv[]) {
                 double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
                 log.add(step, value);
                 std::cout << "CUDA step " << step + 1 << "/" << max_steps << " loss " << value
-                          << " tokens/s " << (double(step + 1) * batch_size * block_size / seconds) << std::endl;
+                          << " tokens/s " << (double(step + 1 - start_step) * batch_size * block_size / seconds) << std::endl;
             }
-            if (step > 0 && step % 1000 == 0) {
-                gpu.copy_to_host();
-                save_checkpoint(model, optimizer, step, stoi, itos, "checkpoint_" + std::to_string(step) + ".bin");
+            if (optimizer.t % 1000 == 0) {
+                if (!save_gpu("checkpoint_" + std::to_string(optimizer.t) + ".bin")) return 1;
             }
         }
-        gpu.copy_to_host();
-        save_checkpoint(model, optimizer, max_steps, stoi, itos, "checkpoint_final.bin");
+        if (!save_gpu("checkpoint_final.bin")) return 1;
         log.save("loss_log.json");
         return 0;
     }
@@ -550,15 +548,15 @@ int main(int argc, char* argv[]) {
         }
         
         // Save checkpoint
-        if (step > 0 && step % 1000 == 0) {
-            std::string checkpoint_file = checkpoint_dir + "checkpoint_" + std::to_string(step) + ".bin";
-            save_checkpoint(model, optimizer, step, stoi, itos, checkpoint_file);
+        if (optimizer.t % 1000 == 0) {
+            std::string checkpoint_file = checkpoint_dir + "checkpoint_" + std::to_string(optimizer.t) + ".bin";
+            if (!save_checkpoint(model, optimizer, stoi, checkpoint_file)) return 1;
         }
     }
     
     // Save final checkpoint
     std::string final_checkpoint = checkpoint_dir + "checkpoint_final.bin";
-    save_checkpoint(model, optimizer, max_steps, stoi, itos, final_checkpoint);
+    if (!save_checkpoint(model, optimizer, stoi, final_checkpoint)) return 1;
     
     // Save loss log
     std::string loss_log_file = checkpoint_dir + "loss_log.json";

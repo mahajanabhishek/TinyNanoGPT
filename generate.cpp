@@ -1,4 +1,7 @@
 #include "model.h"
+#ifdef TINYNANOGPT_CUDA
+#include "cuda_training.h"
+#endif
 #include <iostream>
 #include <fstream>
 #include <vector>
@@ -9,7 +12,7 @@
 #include <algorithm>
 
 // Function to load checkpoint
-void load_checkpoint(GPT& model, AdamW& optimizer, int& step, std::unordered_map<char, int>& stoi, std::unordered_map<int, char>& itos, const std::string& filename) {
+void load_checkpoint(GPT& model, AdamW& optimizer, std::unordered_map<char, int>& stoi, std::unordered_map<int, char>& itos, const std::string& filename) {
     std::ifstream file(filename, std::ios::binary);
     if (!file.is_open()) {
         std::cerr << "Could not open checkpoint file for reading: " << filename << std::endl;
@@ -72,7 +75,7 @@ void load_checkpoint(GPT& model, AdamW& optimizer, int& step, std::unordered_map
     }
 
     file.close();
-    std::cout << "Checkpoint loaded from " << filename << " (step " << step << ")" << std::endl;
+    std::cout << "Checkpoint loaded from " << filename << " (step " << optimizer.t << ")" << std::endl;
 }
 
 // Function to generate text
@@ -225,7 +228,16 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    if (!matrix_backend::configure(device)) return 1;
+    if (device == "cuda") {
+#ifndef TINYNANOGPT_CUDA
+        std::cerr << "Use make cuda-generate and build/cuda/generate --device cuda\n";
+        return 1;
+#endif
+        if (!(temperature > 0) || !std::isfinite(temperature)) {
+            std::cerr << "Temperature must be positive and finite\n";
+            return 1;
+        }
+    } else if (!matrix_backend::configure(device)) return 1;
 
     // Set seed if provided
     if (seed != -1) {
@@ -263,10 +275,9 @@ int main(int argc, char* argv[]) {
     AdamW optimizer;
     std::unordered_map<char, int> stoi;
     std::unordered_map<int, char> itos;
-    int dummy_step = 0;
 
     // Load the checkpoint
-    load_checkpoint(model, optimizer, dummy_step, stoi, itos, checkpoint_path);
+    load_checkpoint(model, optimizer, stoi, itos, checkpoint_path);
 
     std::cout << "Generating text..." << std::endl;
     std::cout << "Prompt: \"" << prompt << "\"" << std::endl;
@@ -276,7 +287,23 @@ int main(int argc, char* argv[]) {
     }
 
     // Generate text
-    std::string output = generate(model, prompt, stoi, itos, max_new_tokens, temperature, top_k, seed);
+    std::string output;
+#ifdef TINYNANOGPT_CUDA
+    if (device == "cuda") {
+        std::cout << "Generation backend: CUDA\n";
+        CudaModel gpu(model, model_parameters(model));
+        std::vector<int64_t> ids;
+        for (char c : prompt) {
+            if (stoi.count(c)) ids.push_back(stoi.at(c));
+        }
+        if (ids.empty()) output = prompt;
+        else for (auto id : gpu.sample(ids, max_new_tokens, temperature, top_k, seed))
+            output += itos.at(id);
+    } else
+#endif
+    {
+        output = generate(model, prompt, stoi, itos, max_new_tokens, temperature, top_k, seed);
+    }
 
     std::cout << "\nGenerated text:\n";
     std::cout << output << std::endl;

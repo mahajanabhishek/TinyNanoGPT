@@ -76,6 +76,23 @@ Each optimizer step accumulates the requested batch in groups of at most eight
 sequences. The trainer prints cumulative training throughput and writes the
 branch's binary checkpoints for use with the existing generator.
 
+To continue CUDA training in a fresh run directory, pass
+`--resume /path/to/checkpoint_final.bin --max_steps 1000` to the same training
+command. The step target is cumulative. Use the original data, dimensions and
+batch size to continue the same sequence of training windows. The binary
+checkpoint restores weights and step count. New CUDA checkpoints also save
+AdamW moments, per-parameter update counts, and the next data position in
+the same atomic write. Older checkpoints load with fresh AdamW moments.
+For the same learning-rate trajectory, keep the original total step target.
+
+For GPU generation, run `make cuda-generate` from the repository root.
+From the training run directory created above, run:
+
+```bash
+../cuda/generate --device cuda --checkpoint checkpoint_final.bin \
+  --prompt "ROMEO:" --max_new_tokens 300 --temperature 0.8 --top_k 40 --seed 42
+```
+
 ### Training
 ```bash
 ./train --data ./data/shakespeare.txt --max_steps 1000 --batch_size 32 --block_size 128

@@ -7,13 +7,11 @@
 
 // Keep the CPU model as the checkpoint representation. Device parameters stay
 // resident across steps, including the shared embedding/output weight.
-class CudaTrainer {
+class CudaModel {
+protected:
     GPT& model;
     std::unordered_map<Tensor*, at::Tensor> weights;
     std::vector<at::Tensor> parameters;
-    at::Tensor corpus, positions;
-    std::unique_ptr<torch::optim::AdamW> adam;
-    int64_t cursor = 0;
 
     at::Tensor linear(const at::Tensor& x, Tensor& w, Tensor& b) {
         return at::linear(x, weights.at(&w).t(), weights.at(&b));
@@ -23,7 +21,8 @@ class CudaTrainer {
     }
     at::Tensor logits(const at::Tensor& ids) {
         const auto& cfg = model.config;
-        auto x = at::embedding(weights.at(&model.wte_weight), ids) + weights.at(&model.wpe_weight);
+        auto x = at::embedding(weights.at(&model.wte_weight), ids)
+            + weights.at(&model.wpe_weight).narrow(0, 0, ids.size(1));
         for (auto& block : model.blocks) {
             auto& a = block.attn;
             auto normalized = norm(x, block.ln_1_weight, block.ln_1_bias);
@@ -41,15 +40,44 @@ class CudaTrainer {
         return at::linear(norm(x, model.ln_f_weight, model.ln_f_bias), weights.at(&model.wte_weight));
     }
 public:
-    CudaTrainer(GPT& host, const std::vector<Tensor*>& params, const std::vector<int>& tokens)
+    CudaModel(GPT& host, const std::vector<Tensor*>& params, bool training = false)
         : model(host) {
         at::globalContext().setFloat32MatmulPrecision("high");
         for (auto* p : params) {
             auto value = at::from_blob(p->data.data(), p->dims, at::kFloat).to(at::kCUDA);
-            value.set_requires_grad(true);
+            value.set_requires_grad(training);
             weights.emplace(p, value);
             parameters.push_back(value);
         }
+    }
+
+    std::vector<int64_t> sample(const std::vector<int64_t>& prompt, int count,
+                                float temperature, int top_k, int seed) {
+        at::NoGradGuard guard;
+        if (seed >= 0) at::manual_seed(seed);
+        auto ids = at::tensor(prompt, at::kLong).to(at::kCUDA).unsqueeze(0);
+        for (int i = 0; i < count; ++i) {
+            int64_t length = std::min<int64_t>(ids.size(1), model.config.block_size);
+            auto context = ids.narrow(1, ids.size(1) - length, length);
+            auto scores = logits(context).select(1, length - 1) / temperature;
+            if (top_k > 0 && top_k < scores.size(1)) {
+                auto cutoff = std::get<0>(scores.topk(top_k)).select(1, top_k - 1);
+                scores.masked_fill_(scores < cutoff, -std::numeric_limits<float>::infinity());
+            }
+            ids = at::cat({ids, at::multinomial(scores.softmax(-1), 1)}, 1);
+        }
+        auto host = ids.cpu().contiguous();
+        return {host.data_ptr<int64_t>(), host.data_ptr<int64_t>() + host.numel()};
+    }
+};
+
+class CudaTrainer : public CudaModel {
+    at::Tensor corpus, positions;
+    std::unique_ptr<torch::optim::AdamW> adam;
+    int64_t cursor = 0;
+public:
+    CudaTrainer(GPT& host, const std::vector<Tensor*>& params, const std::vector<int>& tokens, int64_t start)
+        : CudaModel(host, params, true), cursor(start) {
         adam = std::make_unique<torch::optim::AdamW>(parameters, torch::optim::AdamWOptions(0.001));
         corpus = at::tensor(tokens, at::kInt).to(at::Device(at::kCUDA), at::kLong);
         positions = at::arange(model.config.block_size + 1, corpus.options());
@@ -83,5 +111,51 @@ public:
         for (auto& [host, device] : weights) {
             at::from_blob(host->data.data(), host->dims, at::kFloat).copy_(device.detach());
         }
+    }
+
+    // Versioned trailer after the generator-compatible weights and vocabulary.
+    // Persist each parameter's own Adam age: a legacy weight import starts
+    // that age at zero even if its global training step is much larger.
+    void save_optimizer(std::ostream& out) const {
+        out.write("TNGAdam1", 8);
+        out.write(reinterpret_cast<const char*>(&cursor), sizeof(cursor));
+        for (const auto& p : parameters) {
+            const auto entry = adam->state().find(p.unsafeGetTensorImpl());
+            const auto* state = entry == adam->state().end() ? nullptr :
+                &static_cast<const torch::optim::AdamWParamState&>(*entry->second);
+            int64_t age = state ? state->step() : 0;
+            out.write(reinterpret_cast<const char*>(&age), sizeof(age));
+            if (age == 0) continue;
+            for (const auto& moment : {state->exp_avg(), state->exp_avg_sq()}) {
+                auto host = moment.cpu().contiguous();
+                out.write(reinterpret_cast<const char*>(host.data_ptr<float>()), host.numel() * sizeof(float));
+            }
+        }
+    }
+
+    bool load_optimizer(std::istream& in, int completed) {
+        if (in.peek() == std::char_traits<char>::eof()) return false;
+        char tag[8];
+        in.read(tag, sizeof(tag));
+        if (std::string(tag, sizeof(tag)) != "TNGAdam1") throw std::runtime_error("Unknown optimizer trailer");
+        in.read(reinterpret_cast<char*>(&cursor), sizeof(cursor));
+        if (cursor < 0 || cursor > corpus.numel() - positions.numel()) throw std::runtime_error("Invalid saved cursor");
+        for (const auto& p : parameters) {
+            int64_t age;
+            in.read(reinterpret_cast<char*>(&age), sizeof(age));
+            if (age < 0 || age > completed) throw std::runtime_error("Invalid AdamW update count");
+            if (age == 0) continue;
+            auto read_moment = [&]() {
+                auto host = at::empty(p.sizes(), at::kFloat);
+                in.read(reinterpret_cast<char*>(host.data_ptr<float>()), host.numel() * sizeof(float));
+                return host.to(p.device());
+            };
+            auto state = std::make_unique<torch::optim::AdamWParamState>();
+            state->step(age);
+            state->exp_avg(read_moment());
+            state->exp_avg_sq(read_moment());
+            adam->state()[p.unsafeGetTensorImpl()] = std::move(state);
+        }
+        return true;
     }
 };
