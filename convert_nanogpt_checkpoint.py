@@ -4,6 +4,7 @@
 import argparse
 from array import array
 import json
+import os
 from pathlib import Path
 import struct
 import sys
@@ -17,7 +18,31 @@ def read_safetensors(path):
     if payload_offset > len(data):
         raise ValueError("SafeTensors header extends past the end of the file")
     header = json.loads(data[8:payload_offset])
-    return header, memoryview(data)[payload_offset:]
+    if not isinstance(header, dict):
+        raise ValueError("SafeTensors header must be a JSON object")
+    payload = memoryview(data)[payload_offset:]
+    validate_tensor_layout(header, len(payload))
+    return header, payload
+
+
+def validate_tensor_layout(header, payload_size):
+    ranges = []
+    for name, info in header.items():
+        if name == "__metadata__":
+            continue
+        start, end = info["data_offsets"]
+        if type(start) is not int or type(end) is not int or not 0 <= start <= end <= payload_size:
+            raise ValueError(f"{name} has invalid SafeTensors offsets")
+        ranges.append((start, end, name))
+
+    next_offset = 0
+    for start, end, name in sorted(ranges):
+        if start != next_offset:
+            problem = "overlaps the preceding tensor" if start < next_offset else "leaves a gap"
+            raise ValueError(f"{name} {problem} in the SafeTensors payload")
+        next_offset = end
+    if next_offset != payload_size:
+        raise ValueError("SafeTensors payload contains unindexed bytes")
 
 
 def tensor_bytes(header, payload, name, shape):
@@ -26,12 +51,12 @@ def tensor_bytes(header, payload, name, shape):
         raise ValueError(f"{name} must be an F32 tensor with shape {shape}")
     start, end = info["data_offsets"]
     element_count = shape[0] if len(shape) == 1 else shape[0] * shape[1]
-    if not 0 <= start <= end <= len(payload) or end - start != element_count * 4:
+    if end - start != element_count * 4:
         raise ValueError(f"{name} has invalid SafeTensors offsets")
     return payload[start:end]
 
 
-def convert(model_dir, output):
+def convert(model_dir, output, *, force=False):
     if sys.byteorder != "little" or array("f").itemsize != 4:
         raise ValueError("the converter requires a little-endian host with 32-bit floats")
     config_path = model_dir / "config.json"
@@ -51,16 +76,23 @@ def convert(model_dir, output):
     if config["bias"] is not False:
         raise ValueError("this converter expects a nanoGPT model with bias set to false")
 
-    stoi = json.loads(vocab_path.read_text(encoding="utf-8"))["stoi"]
-    if len(stoi) != vocab_size or any(len(char) != 1 or not char.isascii() for char in stoi):
+    vocabulary = json.loads(vocab_path.read_text(encoding="utf-8"))
+    stoi = vocabulary["stoi"]
+    if not isinstance(stoi, dict) or len(stoi) != vocab_size or any(
+        len(char) != 1 or not char.isascii() for char in stoi
+    ):
         raise ValueError("vocab.json must map one ASCII character per token")
     if any(type(index) is not int for index in stoi.values()) or sorted(stoi.values()) != list(range(vocab_size)):
         raise ValueError("vocabulary IDs must be consecutive integers starting at zero")
+    if "itos" in vocabulary and vocabulary["itos"] != {str(index): char for char, index in stoi.items()}:
+        raise ValueError("vocab.json itos must be the inverse of stoi")
 
     header, payload = read_safetensors(weights_path)
     embedding_name = "transformer.wte.weight"
     head_name = "lm_head.weight"
     aliases = header.get("__metadata__", {})
+    if not isinstance(aliases, dict):
+        raise ValueError("SafeTensors metadata must be a JSON object")
     embedding_shape = (vocab_size, width)
     if embedding_name in header and head_name in header:
         embedding = tensor_bytes(header, payload, embedding_name, embedding_shape)
@@ -108,16 +140,24 @@ def convert(model_dir, output):
             out.write(struct.pack("<fii", 0.0, 0, vocab_size))
             for char, index in sorted(stoi.items(), key=lambda entry: entry[1]):
                 out.write(struct.pack("<ci", char.encode("ascii"), index))
-        temporary_path.replace(output)
+        if force:
+            temporary_path.replace(output)
+        else:
+            # Linking publishes the completed file without replacing an existing path.
+            try:
+                os.link(temporary_path, output)
+            except FileExistsError:
+                raise ValueError(f"{output} already exists. Pass --force to replace it.") from None
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model_dir", type=Path, help="directory containing config.json, vocab.json and model.safetensors")
     parser.add_argument("output", type=Path, help="output .bin file for the TinyNanoGPT generator")
+    parser.add_argument("--force", action="store_true", help="replace an existing output file")
     args = parser.parse_args()
     try:
-        convert(args.model_dir, args.output)
+        convert(args.model_dir, args.output, force=args.force)
     except (OSError, ValueError, KeyError, TypeError, struct.error) as error:
         parser.exit(1, f"Conversion failed: {error}\n")
     print(f"Wrote {args.output}")

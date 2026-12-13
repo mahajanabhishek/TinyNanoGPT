@@ -102,6 +102,15 @@ c++ -std=c++17 -O3 -o generate generate.cpp -I.
   --prompt "To be or not" --max_new_tokens 95 --temperature 0.65 --top_k 20 --seed 42
 ```
 
+The converter creates new output files without overwriting existing ones.
+This requires hard-link support on the output filesystem. To replace a
+previously converted checkpoint, rerun the conversion with
+`--force`:
+
+```bash
+python3 convert_nanogpt_checkpoint.py ./shakespeare-nanogpt ./converted-shakespeare.bin --force
+```
+
 The converter runs locally with Python 3.8+ and the standard library. It
 supports bias-free, character-level nanoGPT SafeTensors exports with FP32
 weights, tied embeddings, and an ASCII vocabulary. The converted file is
