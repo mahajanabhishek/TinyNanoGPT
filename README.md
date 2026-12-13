@@ -84,6 +84,30 @@ Checkpoints are saved periodically during training and include:
 
 The final checkpoint is saved as `checkpoint_final.bin` in the current directory.
 
+### Generate with the community Shakespeare checkpoint
+
+The [community Shakespeare model](https://huggingface.co/codeby-hp/nanogpt-shakespeare)
+was trained with Python nanoGPT. Use the local converter to turn its
+SafeTensors export into the binary format used by the C++ generator.
+
+Download `config.json`, `vocab.json`, and `model.safetensors` from the
+[model's files](https://huggingface.co/codeby-hp/nanogpt-shakespeare/tree/main)
+and put them together in a directory named `shakespeare-nanogpt`. From the
+root of this repository, run:
+
+```bash
+python3 convert_nanogpt_checkpoint.py ./shakespeare-nanogpt ./converted-shakespeare.bin
+c++ -std=c++17 -O3 -o generate generate.cpp -I.
+./generate --checkpoint ./converted-shakespeare.bin \
+  --prompt "To be or not" --max_new_tokens 95 --temperature 0.65 --top_k 20 --seed 42
+```
+
+The converter runs locally with Python 3.8+ and the standard library. It
+supports bias-free, character-level nanoGPT SafeTensors exports with FP32
+weights, tied embeddings, and an ASCII vocabulary. The converted file is
+for text generation. The displayed step is `0` because the export has no
+training state. The same seed can produce different text across platforms.
+
 ## Implementation Details
 
 ### Tensor Operations
