@@ -122,10 +122,14 @@ class CudaTrainer : public CudaModel {
     void configure_precision(const std::string& requested) {
         std::unique_ptr<void, decltype(&dlclose)> driver(dlopen("libcuda.so.1", RTLD_NOW), dlclose);
         if (!driver) throw std::runtime_error("Cannot open NVIDIA CUDA driver");
+        auto get_device = reinterpret_cast<int (*)(int*, int)>(
+            dlsym(driver.get(), "cuDeviceGet"));
         auto capability = reinterpret_cast<int (*)(int*, int*, int)>(
             dlsym(driver.get(), "cuDeviceComputeCapability"));
-        int major, minor;
-        if (!capability || capability(&major, &minor, parameters.front().get_device()) != 0)
+        int device, major, minor;
+        if (!get_device || !capability ||
+            get_device(&device, parameters.front().get_device()) != 0 ||
+            capability(&major, &minor, device) != 0)
             throw std::runtime_error("Cannot query CUDA compute capability");
         auto mode = mixed::select(requested, major, minor);
         if (mode == mixed::Precision::bf16) compute = at::kBFloat16;
@@ -154,8 +158,10 @@ public:
                     if (p.grad().defined()) p.grad().mul_(1.0f / scale.value);
             }
             const double norm = torch::nn::utils::clip_grad_norm_(parameters, 1.0);
-            if (compute != at::kFloat && (!std::isfinite(norm) || !std::isfinite(loss.item<float>()))) {
-                if (compute != at::kHalf) throw std::runtime_error("Non-finite BF16 loss or gradient");
+            const auto precision = compute == at::kHalf ? mixed::Precision::fp16 :
+                                   compute == at::kBFloat16 ? mixed::Precision::bf16 :
+                                   mixed::Precision::fp32;
+            if (mixed::retry_nonfinite(precision, loss.item<float>(), norm)) {
                 scale.overflow();
                 std::cerr << "Retrying batch with FP16 loss scale " << scale.value << std::endl;
                 continue;

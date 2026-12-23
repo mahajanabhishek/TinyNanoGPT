@@ -20,6 +20,15 @@ inline Precision select(const std::string& requested, int major, int minor) {
     throw std::invalid_argument("Expected --precision auto, fp32, fp16 or bf16");
 }
 
+// Reject invalid updates before AdamW can change parameters or optimizer state.
+inline bool retry_nonfinite(Precision precision, float loss, double grad_norm) {
+    if (std::isfinite(loss) && std::isfinite(grad_norm)) return false;
+    if (precision == Precision::fp16) return true;
+    throw std::runtime_error(precision == Precision::bf16 ?
+                             "Non-finite BF16 loss or gradient" :
+                             "Non-finite FP32 loss or gradient");
+}
+
 struct LossScale {
     float value = 65536;
     int successes = 0;
