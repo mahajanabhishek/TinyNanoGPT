@@ -83,8 +83,27 @@ cd "$run_dir"
 ```
 
 This target links the LibTorch libraries shipped with PyTorch. Training uses
-GPU-resident weights and AdamW state, causal scaled dot-product attention, and
-FP32 parameters with high-precision-mode float32 matmuls (TF32 permitted).
+causal scaled dot-product attention and keeps the FP32 master parameters
+and AdamW moments on the GPU. The trainer prints the detected
+compute capability and selected precision at startup.
+
+CUDA training defaults to `--precision auto`. It uses FP16 on Turing (7.5,
+including T4), BF16 on Ampere and newer (8.0+, including RTX 3070 Laptop),
+and FP32 on older GPUs. Override with `--precision fp32` for a full precision
+baseline, `--precision fp16`, or `--precision bf16` (8.0+). Projection and
+attention operations use the selected dtype. Residuals, layer normalization
+and cross-entropy stay FP32. FP16 scales the loss dynamically and retries
+overflowing batches before updating the optimizer.
+
+Existing checkpoints can resume with any supported precision. FP16 adds
+optional scaler state after the existing AdamW data. The FP32 weight layout
+and generator are unchanged. Different precisions can produce different
+training trajectories.
+
+Run `python3 tests/mixed_precision.py build/cuda/train build/generate` after
+building both targets on a CUDA host to check cross-precision resume and
+generation.
+
 Each optimizer step accumulates the requested batch in groups of at most eight
 sequences. The trainer prints cumulative training throughput and writes the
 branch's binary checkpoints for use with the existing generator.

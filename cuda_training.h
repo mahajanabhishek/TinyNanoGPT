@@ -1,6 +1,8 @@
 #pragma once
 
 #include "model.h"
+#include "cuda_precision.h"
+#include <dlfcn.h>
 #include <ATen/ATen.h>
 #include <torch/optim/adamw.h>
 #include <torch/nn/utils/clip_grad.h>
@@ -13,8 +15,12 @@ protected:
     std::unordered_map<Tensor*, at::Tensor> weights;
     std::vector<at::Tensor> parameters;
 
+    at::ScalarType compute = at::kFloat;
+
+    // Cast only projection operands. Autograd accumulates into FP32 leaves,
+    // including the shared embedding/output matrix.
     at::Tensor linear(const at::Tensor& x, Tensor& w, Tensor& b) {
-        return at::linear(x, weights.at(&w).t(), weights.at(&b));
+        return at::linear(x.to(compute), weights.at(&w).to(compute).t(), weights.at(&b).to(compute));
     }
     at::Tensor norm(const at::Tensor& x, Tensor& w, Tensor& b) {
         return at::layer_norm(x, {model.config.n_embd}, weights.at(&w), weights.at(&b));
@@ -37,7 +43,8 @@ protected:
             auto hidden = at::gelu(linear(normalized, m.c_fc_weight, m.c_fc_bias));
             x = x + linear(hidden, m.c_proj_weight, m.c_proj_bias);
         }
-        return at::linear(norm(x, model.ln_f_weight, model.ln_f_bias), weights.at(&model.wte_weight));
+        auto final_norm = norm(x, model.ln_f_weight, model.ln_f_bias);
+        return at::linear(final_norm.to(compute), weights.at(&model.wte_weight).to(compute)).to(at::kFloat);
     }
 public:
     CudaModel(GPT& host, const std::vector<Tensor*>& params, bool training = false)
@@ -75,15 +82,62 @@ class CudaTrainer : public CudaModel {
     at::Tensor corpus, positions;
     std::unique_ptr<torch::optim::AdamW> adam;
     int64_t cursor = 0;
+    mixed::LossScale scale;
+
+    // The LibTorch wheel build doesn't require CUDA toolkit headers. Query
+    // the already initialized driver using the visible LibTorch device index.
+    void configure_precision(const std::string& requested) {
+        std::unique_ptr<void, decltype(&dlclose)> driver(dlopen("libcuda.so.1", RTLD_NOW), dlclose);
+        if (!driver) throw std::runtime_error("Cannot open NVIDIA CUDA driver");
+        auto capability = reinterpret_cast<int (*)(int*, int*, int)>(
+            dlsym(driver.get(), "cuDeviceComputeCapability"));
+        int major, minor;
+        if (!capability || capability(&major, &minor, parameters.front().get_device()) != 0)
+            throw std::runtime_error("Cannot query CUDA compute capability");
+        auto mode = mixed::select(requested, major, minor);
+        if (mode == mixed::Precision::bf16) compute = at::kBFloat16;
+        if (mode == mixed::Precision::fp16) compute = at::kHalf;
+        if (requested == "fp32") at::globalContext().setFloat32MatmulPrecision("highest");
+        std::cout << "CUDA compute capability " << major << "." << minor << " precision "
+                  << (compute == at::kHalf ? "fp16" : compute == at::kBFloat16 ? "bf16" : "fp32")
+                  << std::endl;
+    }
 public:
-    CudaTrainer(GPT& host, const std::vector<Tensor*>& params, const std::vector<int>& tokens, int64_t start)
+    CudaTrainer(GPT& host, const std::vector<Tensor*>& params, const std::vector<int>& tokens, int64_t start, const std::string& precision)
         : CudaModel(host, params, true), cursor(start) {
+        configure_precision(precision);
         adam = std::make_unique<torch::optim::AdamW>(parameters, torch::optim::AdamWOptions(0.001));
         corpus = at::tensor(tokens, at::kInt).to(at::Device(at::kCUDA), at::kLong);
         positions = at::arange(model.config.block_size + 1, corpus.options());
     }
 
     at::Tensor step(int batch, float lr) {
+        // Retry an overflowing update without advancing Adam, data or schedule.
+        for (;;) {
+            auto loss = accumulate(batch);
+            if (compute == at::kHalf) {
+                at::NoGradGuard guard;
+                for (auto& p : parameters)
+                    if (p.grad().defined()) p.grad().mul_(1.0f / scale.value);
+            }
+            const double norm = torch::nn::utils::clip_grad_norm_(parameters, 1.0);
+            if (compute != at::kFloat && (!std::isfinite(norm) || !std::isfinite(loss.item<float>()))) {
+                if (compute != at::kHalf) throw std::runtime_error("Non-finite BF16 loss or gradient");
+                scale.overflow();
+                std::cerr << "Retrying batch with FP16 loss scale " << scale.value << std::endl;
+                continue;
+            }
+            adam->param_groups()[0].options().set_lr(lr);
+            adam->step();
+            if (compute == at::kHalf) scale.success();
+            cursor += batch;
+            if (cursor > corpus.numel() - positions.numel()) cursor = 0;
+            return loss;
+        }
+    }
+
+private:
+    at::Tensor accumulate(int batch) {
         adam->zero_grad();
         const int64_t last = corpus.numel() - positions.numel();
         auto total = at::zeros({}, weights.at(&model.wte_weight).options().requires_grad(false));
@@ -97,16 +151,13 @@ public:
             auto scores = logits(window.slice(1, 0, model.config.block_size));
             auto targets = window.slice(1, 1).reshape({-1});
             auto loss = at::cross_entropy_loss(scores.flatten(0, 1), targets) * (double(count) / batch);
-            loss.backward();
+            if (compute == at::kHalf) (loss * scale.value).backward();
+            else loss.backward();
             total += loss.detach();
         }
-        cursor += batch;
-        if (cursor > last) cursor = 0;
-        torch::nn::utils::clip_grad_norm_(parameters, 1.0);
-        adam->param_groups()[0].options().set_lr(lr);
-        adam->step();
         return total;
     }
+public:
     void copy_to_host() {
         for (auto& [host, device] : weights) {
             at::from_blob(host->data.data(), host->dims, at::kFloat).copy_(device.detach());
@@ -130,6 +181,11 @@ public:
                 auto host = moment.cpu().contiguous();
                 out.write(reinterpret_cast<const char*>(host.data_ptr<float>()), host.numel() * sizeof(float));
             }
+        }
+        if (compute == at::kHalf) {
+            out.write("TNGScal1", 8);
+            out.write(reinterpret_cast<const char*>(&scale.value), sizeof(scale.value));
+            out.write(reinterpret_cast<const char*>(&scale.successes), sizeof(scale.successes));
         }
     }
 
@@ -155,6 +211,16 @@ public:
             state->exp_avg(read_moment());
             state->exp_avg_sq(read_moment());
             adam->state()[p.unsafeGetTensorImpl()] = std::move(state);
+        }
+        // Legacy and FP32/BF16 files end immediately after AdamW.
+        if (in.peek() != std::char_traits<char>::eof()) {
+            in.read(tag, sizeof(tag));
+            if (std::string(tag, sizeof(tag)) != "TNGScal1") throw std::runtime_error("Unknown scaler trailer");
+            in.read(reinterpret_cast<char*>(&scale.value), sizeof(scale.value));
+            in.read(reinterpret_cast<char*>(&scale.successes), sizeof(scale.successes));
+            if (!(scale.value >= 1.0f / 65536 && scale.value <= 16777216.0f) ||
+                scale.successes < 0 || scale.successes >= 2000)
+                throw std::runtime_error("Invalid FP16 scaler state");
         }
         return true;
     }

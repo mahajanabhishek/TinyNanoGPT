@@ -367,6 +367,7 @@ int main(int argc, char* argv[]) {
     int seed = 42;
     
     std::string device = "auto";
+    std::string precision = "auto";
     std::string resume_path;
 
     // Parse command line arguments (simplified)
@@ -378,6 +379,12 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
             device = argv[++i];
+        } else if (arg == "--precision") {
+            if (++i >= argc) {
+                std::cerr << "Missing value for --precision\n";
+                return 1;
+            }
+            precision = argv[i];
         } else if (arg == "--resume") {
             if (++i == argc) { std::cerr << "Missing checkpoint path\n"; return 1; }
             resume_path = argv[i];
@@ -400,6 +407,10 @@ int main(int argc, char* argv[]) {
         }
     }
     
+    if (precision != "auto" && device != "cuda") {
+        std::cerr << "--precision requires --device cuda\n";
+        return 1;
+    }
     if (!resume_path.empty() && device != "cuda") {
         std::cerr << "--resume requires --device cuda\n";
         return 1;
@@ -458,7 +469,7 @@ int main(int argc, char* argv[]) {
     auto params = model_parameters(model);
     
 #ifdef TINYNANOGPT_CUDA
-    if (device == "cuda") {
+    if (device == "cuda") try {
         int start_step = 0;
         std::ifstream resume;
         if (!resume_path.empty()) {
@@ -476,7 +487,7 @@ int main(int argc, char* argv[]) {
             }
         }
         const int64_t batches_per_pass = (static_cast<int64_t>(tokens.size()) - block_size + batch_size - 1) / batch_size;
-        CudaTrainer gpu(model, params, tokens, (start_step % batches_per_pass) * batch_size);
+        CudaTrainer gpu(model, params, tokens, (start_step % batches_per_pass) * batch_size, precision);
         if (resume.is_open()) {
             try {
                 bool restored = gpu.load_optimizer(resume, start_step);
@@ -513,6 +524,9 @@ int main(int argc, char* argv[]) {
         if (!save_gpu("checkpoint_final.bin")) return 1;
         log.save("loss_log.json");
         return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "CUDA training failed: " << e.what() << '\n';
+        return 1;
     }
 #endif
     optimizer.init(params);
