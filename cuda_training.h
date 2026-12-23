@@ -4,6 +4,7 @@
 #include "cuda_precision.h"
 #include <dlfcn.h>
 #include <ATen/ATen.h>
+#include <ATen/autocast_mode.h>
 #include <torch/optim/adamw.h>
 #include <torch/nn/utils/clip_grad.h>
 
@@ -17,10 +18,41 @@ protected:
 
     at::ScalarType compute = at::kFloat;
 
-    // Cast only projection operands. Autograd accumulates into FP32 leaves,
-    // including the shared embedding/output matrix.
+    // CUDA autocast keeps the FP32 leaves (and their gradients) intact while
+    // caching safe lower-precision projection casts within one update.
+    class AutocastGuard {
+        bool enabled;
+        bool cache_enabled;
+        at::ScalarType dtype;
+    public:
+        explicit AutocastGuard(at::ScalarType requested_compute) : compute(requested_compute) {
+            if (compute == at::kFloat) return;
+            enabled = at::autocast::is_autocast_enabled(at::kCUDA);
+            cache_enabled = at::autocast::is_autocast_cache_enabled();
+            dtype = at::autocast::get_autocast_dtype(at::kCUDA);
+            at::autocast::increment_nesting();
+            at::autocast::set_autocast_cache_enabled(true);
+            at::autocast::set_autocast_dtype(at::kCUDA, compute);
+            at::autocast::set_autocast_enabled(at::kCUDA, true);
+        }
+        ~AutocastGuard() {
+            if (compute == at::kFloat) return;
+            at::autocast::set_autocast_enabled(at::kCUDA, enabled);
+            at::autocast::set_autocast_dtype(at::kCUDA, dtype);
+            at::autocast::set_autocast_cache_enabled(cache_enabled);
+            if (at::autocast::decrement_nesting() == 0) at::autocast::clear_cache();
+        }
+    private:
+        at::ScalarType compute = at::kFloat;
+    };
+
     at::Tensor linear(const at::Tensor& x, Tensor& w, Tensor& b) {
-        return at::linear(x.to(compute), weights.at(&w).to(compute).t(), weights.at(&b).to(compute));
+        // The host representation stores projection weights as [in, out].
+        // addmm accepts that layout directly, so CUDA autocast can recognize
+        // the FP32 leaf as cacheable instead of receiving a transposed view.
+        auto shape = x.sizes().vec();
+        shape.back() = weights.at(&w).size(1);
+        return at::addmm(weights.at(&b), x.flatten(0, -2), weights.at(&w)).reshape(shape);
     }
     at::Tensor norm(const at::Tensor& x, Tensor& w, Tensor& b) {
         return at::layer_norm(x, {model.config.n_embd}, weights.at(&w), weights.at(&b));
@@ -44,7 +76,7 @@ protected:
             x = x + linear(hidden, m.c_proj_weight, m.c_proj_bias);
         }
         auto final_norm = norm(x, model.ln_f_weight, model.ln_f_bias);
-        return at::linear(final_norm.to(compute), weights.at(&model.wte_weight).to(compute)).to(at::kFloat);
+        return at::linear(final_norm, weights.at(&model.wte_weight));
     }
 public:
     CudaModel(GPT& host, const std::vector<Tensor*>& params, bool training = false)
@@ -61,6 +93,7 @@ public:
     std::vector<int64_t> sample(const std::vector<int64_t>& prompt, int count,
                                 float temperature, int top_k, int seed) {
         at::NoGradGuard guard;
+        AutocastGuard autocast(compute);
         if (seed >= 0) at::manual_seed(seed);
         auto ids = at::tensor(prompt, at::kLong).to(at::kCUDA).unsqueeze(0);
         for (int i = 0; i < count; ++i) {
@@ -139,6 +172,7 @@ public:
 private:
     at::Tensor accumulate(int batch) {
         adam->zero_grad();
+        AutocastGuard autocast(compute);
         const int64_t last = corpus.numel() - positions.numel();
         auto total = at::zeros({}, weights.at(&model.wte_weight).options().requires_grad(false));
         // Accumulation bounds activation memory while preserving the batch mean.
